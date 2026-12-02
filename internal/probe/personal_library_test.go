@@ -111,7 +111,7 @@ func startProbeFixture(t *testing.T, libs []bhpan.Library) (*httptest.Server, *a
 			}
 			w.WriteHeader(200)
 		case "/api/efast/v1/dir/copy":
-			writeJSON(map[string]string{"docid": "gns://personal-lib/tempdir/nested/copied_1"})
+			writeJSON(map[string]string{"docid": "gns://personal-lib/tempdir/nested/moved_1"})
 		case "/api/efast/v1/dir/move":
 			writeJSON(map[string]string{"docid": "gns://personal-lib/tempdir/moved_1"})
 		case "/api/efast/v1/file/delete":

@@ -32,11 +32,12 @@ type storedShare struct {
 }
 
 type fixtureOptions struct {
-	recycleDecoys bool
-	omitFile      bool
-	omitFolder    bool
-	archiveEntry  string
-	archiveBody   []byte
+	recycleDecoys           bool
+	omitFile                bool
+	omitFolder              bool
+	restoreOutsideDirectory bool
+	archiveEntry            string
+	archiveBody             []byte
 }
 
 func probeFixture(t *testing.T, options fixtureOptions) bhpan.Config {
@@ -125,7 +126,13 @@ func probeFixture(t *testing.T, options fixtureOptions) bhpan.Config {
 			it.parent = str("destparent")
 			replyJSON(map[string]string{"docid": it.parent + "/" + oid})
 		case "/api/efast/v1/file/delete":
-			oid := str("docid")[strings.LastIndex(str("docid"), "/")+1:]
+			docID := str("docid")
+			if strings.HasPrefix(docID, rootID+"/other/") {
+				t.Error("probe attempted to delete a file outside the created directory")
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			oid := docID[strings.LastIndex(docID, "/")+1:]
 			if it := items[oid]; it != nil {
 				it.deleted = true
 				it.deletions++
@@ -169,6 +176,9 @@ func probeFixture(t *testing.T, options fixtureOptions) bhpan.Config {
 			oid := str("docid")[strings.LastIndex(str("docid"), "/")+1:]
 			it := items[oid]
 			it.deleted = false
+			if options.restoreOutsideDirectory {
+				it.parent = rootID + "/other"
+			}
 			replyJSON(map[string]string{"docid": it.parent + "/" + oid})
 		case "/api/efast/v1/recycle/delete":
 			oid := str("docid")[strings.LastIndex(str("docid"), "/")+1:]
@@ -428,6 +438,23 @@ func TestProbeArchiveChecksZIPContents(t *testing.T) {
 				t.Fatalf("archive flag or cleanup is incorrect: %+v", report)
 			}
 		})
+	}
+}
+
+func TestProbeLeavesFileRestoredOutsideTemporaryDirectory(t *testing.T) {
+	cfg := probeFixture(t, fixtureOptions{restoreOutsideDirectory: true})
+	in := strings.NewReader(`{"Accounts":[{"Username":"u","Password":"p"}],"Files":true}`)
+	var stdout bytes.Buffer
+	if err := Run(context.Background(), cfg, in, &stdout); !errors.Is(err, ErrProbeFailed) {
+		t.Fatalf("expected restored address mismatch, got %v", err)
+	}
+	var report map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report["error"] != "probe: restored object identity mismatch" ||
+		report["permanent_absence_verified"] != nil || report["temporary_directory_removed"] != true {
+		t.Fatalf("unexpected cleanup receipt: %+v", report)
 	}
 }
 

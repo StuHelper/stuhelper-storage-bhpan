@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"regexp"
 	"strings"
 	"time"
 
@@ -152,6 +153,10 @@ func files(ctx context.Context, cfg bhpan.Config, c *bhpan.Client, root string, 
 	if err != nil {
 		return err
 	}
+	dirID, err := childObjectID(root, dir)
+	if err != nil {
+		return err
+	}
 	result["temporary_directory_created"] = true
 	defer func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -159,7 +164,7 @@ func files(ctx context.Context, cfg bhpan.Config, c *bhpan.Client, root string, 
 		e := c.Delete(cleanCtx, dir)
 		if e == nil {
 			var recycleID string
-			recycleID, e = recycled(cleanCtx, c, root, dir, true)
+			recycleID, e = recycled(cleanCtx, c, root, dirID, true)
 			if e == nil {
 				e = c.Purge(cleanCtx, recycleID)
 			}
@@ -172,6 +177,9 @@ func files(ctx context.Context, cfg bhpan.Config, c *bhpan.Client, root string, 
 	payload := append([]byte("StuHelper BHpan adapter verification\n"), nonce...)
 	upload, err := c.BeginUpload(ctx, dir, "probe.bin", int64(len(payload)))
 	if err != nil {
+		return err
+	}
+	if _, err = childObjectID(dir, upload.DocumentID); err != nil {
 		return err
 	}
 	if _, err = c.WriteUpload(ctx, upload, bytes.NewReader(payload)); err != nil {
@@ -197,7 +205,14 @@ func files(ctx context.Context, cfg bhpan.Config, c *bhpan.Client, root string, 
 	if err != nil {
 		return err
 	}
+	if _, err = childObjectID(dir, nested); err != nil {
+		return err
+	}
 	copied, err := c.Copy(ctx, upload.DocumentID, nested)
+	if err != nil {
+		return err
+	}
+	stableID, err := childObjectID(nested, copied)
 	if err != nil {
 		return err
 	}
@@ -208,6 +223,9 @@ func files(ctx context.Context, cfg bhpan.Config, c *bhpan.Client, root string, 
 	if err != nil {
 		return err
 	}
+	if moved != dir+"/"+stableID {
+		return errors.New("probe: moved object identity mismatch")
+	}
 	recycleName := "restore-" + hex.EncodeToString(nonce) + ".bin"
 	if err = c.Rename(ctx, moved, recycleName); err != nil {
 		return err
@@ -215,17 +233,16 @@ func files(ctx context.Context, cfg bhpan.Config, c *bhpan.Client, root string, 
 	if err = c.Delete(ctx, moved); err != nil {
 		return err
 	}
-	recycleID, err := recycled(ctx, c, root, moved, false)
+	recycleID, err := recycled(ctx, c, root, stableID, false)
 	if err != nil {
 		return err
 	}
-	stableID := objectID(root, moved)
 	result["recycle_object_id_preserved"] = true
 	restored, err := c.Restore(ctx, recycleID)
 	if err != nil {
 		return err
 	}
-	if objectID(root, restored) != stableID {
+	if restored != moved {
 		return errors.New("probe: restored object identity mismatch")
 	}
 	if err = verifyDownload(ctx, c, restored, payload); err != nil {
@@ -234,7 +251,7 @@ func files(ctx context.Context, cfg bhpan.Config, c *bhpan.Client, root string, 
 	if err = c.Delete(ctx, restored); err != nil {
 		return err
 	}
-	recycleID, err = recycled(ctx, c, root, restored, false)
+	recycleID, err = recycled(ctx, c, root, stableID, false)
 	if err != nil {
 		return err
 	}
@@ -479,29 +496,32 @@ func sharedDirectory(ctx context.Context, cfg bhpan.Config, c *bhpan.Client, fol
 	return nil
 }
 
-func objectID(root, docID string) string {
-	relative, ok := strings.CutPrefix(docID, root+"/")
-	if !ok {
-		return ""
-	}
-	return relative[strings.LastIndexByte(relative, '/')+1:]
-}
+var gnsObjectID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
-func recycled(ctx context.Context, c *bhpan.Client, root, liveID string, directory bool) (string, error) {
-	id := objectID(root, liveID)
-	if id == "" {
+func childObjectID(parent, docID string) (string, error) {
+	id, ok := strings.CutPrefix(docID, parent+"/")
+	if !ok || !gnsObjectID.MatchString(id) {
 		return "", errors.New("probe: could not verify created object identity")
 	}
-	var recycledID string
+	return id, nil
+}
+
+func recycled(ctx context.Context, c *bhpan.Client, root, objectID string, directory bool) (string, error) {
+	match := func(entry bhpan.Entry) bool {
+		// For directories, only a GNS address in the selected library with
+		// the created object's identifier proves identity.
+		return strings.HasPrefix(entry.ID, root+"/") && strings.HasSuffix(entry.ID, "/"+objectID)
+	}
 	if !directory {
-		metadata, err := c.FileInfo(ctx, id)
+		metadata, err := c.FileInfo(ctx, objectID)
 		if err != nil {
 			return "", err
 		}
-		recycledID = metadata.DocumentID
+		match = func(entry bhpan.Entry) bool { return entry.ID == metadata.DocumentID }
 	}
-	for start := 0; start < 10000; start += 100 {
-		d, e := c.RecycleBin(ctx, root, start, 100)
+	const pageSize = 100
+	for start := 0; start < 10000; start += pageSize {
+		d, e := c.RecycleBin(ctx, root, start, pageSize)
 		if e != nil {
 			return "", e
 		}
@@ -510,13 +530,11 @@ func recycled(ctx context.Context, c *bhpan.Client, root, liveID string, directo
 			entries = d.Directories
 		}
 		for _, item := range entries {
-			// The folder API has no FileInfo lookup. Its library-scoped GNS
-			// object identifier is the final component of the created address.
-			if item.ID == recycledID || (directory && objectID(root, item.ID) == id) {
+			if match(item) {
 				return item.ID, nil
 			}
 		}
-		if len(d.Files)+len(d.Directories) < 100 {
+		if len(d.Files)+len(d.Directories) < pageSize {
 			break
 		}
 	}

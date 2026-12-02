@@ -84,6 +84,7 @@
     "BH-17": [
       "internal/probe/probe_test.go#TestProbeFullLifecycleWithOptionalCapabilities",
       "internal/probe/probe_test.go#TestProbeLeavesUnconfirmedRecycleEntriesIntact",
+      "internal/probe/probe_test.go#TestProbeLeavesFileRestoredOutsideTemporaryDirectory",
       "internal/probe/probe_test.go#TestProbeArchiveChecksZIPContents",
       "internal/probe/probe_test.go#TestProbeReportsReceiptWriteFailure"
     ]
