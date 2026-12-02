@@ -19,7 +19,7 @@ for (const [scenario, references] of Object.entries(manifest.scenario_tests)) {
   assert(references.length > 0);
   for (const reference of references) {
     const [file, name] = reference.split('#');
-    assert(/^[a-z_]+_test\.go$/.test(file));
+    assert(/^(?:internal\/probe\/)?[a-z_]+_test\.go$/.test(file));
     assert(/^Test[A-Za-z0-9]+$/.test(name));
     assert(fs.readFileSync(file, 'utf8').includes(`func ${name}(t *testing.T)`), `Missing test: ${reference}`);
   }

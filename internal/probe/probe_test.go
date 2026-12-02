@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 type storedItem struct {
 	id, parent, name, rev string
 	isDir, deleted        bool
+	deletions             int
 	data                  []byte
 }
 
@@ -29,7 +31,16 @@ type storedShare struct {
 	id, itemID, itemType, password string
 }
 
-func TestProbeFullLifecycleWithOptionalCapabilities(t *testing.T) {
+type fixtureOptions struct {
+	recycleDecoys bool
+	omitFile      bool
+	omitFolder    bool
+	archiveEntry  string
+	archiveBody   []byte
+}
+
+func probeFixture(t *testing.T, options fixtureOptions) bhpan.Config {
+	t.Helper()
 	var mu sync.Mutex
 	items := map[string]*storedItem{}
 	shares := map[string]*storedShare{}
@@ -117,18 +128,40 @@ func TestProbeFullLifecycleWithOptionalCapabilities(t *testing.T) {
 			oid := str("docid")[strings.LastIndex(str("docid"), "/")+1:]
 			if it := items[oid]; it != nil {
 				it.deleted = true
+				it.deletions++
 			}
 			w.WriteHeader(http.StatusOK)
 		case "/api/efast/v1/recycle/list":
 			dirs, files := []any{}, []any{}
+			start, _ := in["start"].(float64)
 			for _, it := range items {
 				if it.deleted {
 					recID := rootID + "/recycle/" + it.id
+					if options.recycleDecoys && (it.isDir || it.deletions > 1) {
+						if start == 0 {
+							// A foreign object with the same display name precedes this probe's object.
+							decoy := map[string]any{"docid": rootID + "/recycle/foreign-" + it.id, "name": it.name, "size": 1}
+							if it.isDir {
+								dirs = append(dirs, decoy)
+							} else {
+								files = append(files, decoy)
+							}
+							continue
+						}
+						if (it.isDir && options.omitFolder) || (!it.isDir && options.omitFile) {
+							continue
+						}
+					}
 					if it.isDir {
 						dirs = append(dirs, map[string]any{"docid": recID, "name": it.name, "size": -1})
 					} else {
 						files = append(files, map[string]any{"docid": recID, "name": it.name, "size": len(it.data)})
 					}
+				}
+			}
+			if options.recycleDecoys && start == 0 && len(files)+len(dirs) > 0 {
+				for n := len(files) + len(dirs); n < 100; n++ {
+					files = append(files, map[string]any{"docid": fmt.Sprintf("filler-%d", n), "name": "filler", "size": 1})
 				}
 			}
 			replyJSON(map[string]any{"dirs": dirs, "files": files})
@@ -139,6 +172,11 @@ func TestProbeFullLifecycleWithOptionalCapabilities(t *testing.T) {
 			replyJSON(map[string]string{"docid": it.parent + "/" + oid})
 		case "/api/efast/v1/recycle/delete":
 			oid := str("docid")[strings.LastIndex(str("docid"), "/")+1:]
+			if strings.HasPrefix(oid, "foreign-") {
+				t.Error("probe attempted to purge a foreign recycle entry")
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
 			delete(items, oid)
 			w.WriteHeader(http.StatusOK)
 		case "/api/efast/v1/file/osbeginupload":
@@ -159,7 +197,32 @@ func TestProbeFullLifecycleWithOptionalCapabilities(t *testing.T) {
 		case "/api/efast/v1/file/batchdownload":
 			replyJSON(map[string]string{"url": base + "/archive-zip"})
 		case "/archive-zip":
-			_, _ = w.Write([]byte("PK\x03\x04probe-archive"))
+			if options.archiveBody != nil {
+				_, _ = w.Write(options.archiveBody)
+				return
+			}
+			var contents bytes.Buffer
+			archive := zip.NewWriter(&contents)
+			for _, it := range items {
+				if it.name != "renamed.bin" {
+					continue
+				}
+				name := it.name
+				if options.archiveEntry != "" {
+					name = options.archiveEntry
+				}
+				entry, err := archive.Create(name)
+				if err == nil {
+					_, err = entry.Write(it.data)
+				}
+				if err != nil {
+					t.Error(err)
+				}
+			}
+			if err := archive.Close(); err != nil {
+				t.Error(err)
+			}
+			_, _ = w.Write(contents.Bytes())
 		case "/api/efast/v1/file/osoption":
 			replyJSON(map[string]int64{"partminsize": 16, "partmaxsize": 1024, "partmaxnum": 10})
 		case "/api/efast/v1/file/osinitmultiupload":
@@ -267,8 +330,11 @@ func TestProbeFullLifecycleWithOptionalCapabilities(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	base = srv.URL
+	return bhpan.Config{CloudURL: base, Transport: srv.Client().Transport, Timeout: 5 * time.Second}
+}
 
-	cfg := bhpan.Config{CloudURL: base, Transport: srv.Client().Transport, Timeout: 5 * time.Second}
+func TestProbeFullLifecycleWithOptionalCapabilities(t *testing.T) {
+	cfg := probeFixture(t, fixtureOptions{recycleDecoys: true})
 	stdinJSON, _ := json.Marshal(Input{
 		Accounts:        []Account{{Username: "probe-secret-user", Password: "probe-secret-password"}},
 		Files:           true,
@@ -308,5 +374,72 @@ func TestProbeFullLifecycleWithOptionalCapabilities(t *testing.T) {
 	}
 	if err := Run(context.Background(), cfg, strings.NewReader(`{"Accounts":[{"Username":"u","Password":"p","Mode":"bad"}]}`), &bytes.Buffer{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput, got %v", err)
+	}
+}
+
+func TestProbeLeavesUnconfirmedRecycleEntriesIntact(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options fixtureOptions
+	}{
+		{"file", fixtureOptions{recycleDecoys: true, omitFile: true}},
+		{"folder", fixtureOptions{recycleDecoys: true, omitFolder: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := probeFixture(t, tc.options)
+			var stdout bytes.Buffer
+			in := strings.NewReader(`{"Accounts":[{"Username":"u","Password":"p"}],"Files":true}`)
+			if err := Run(context.Background(), cfg, in, &stdout); !errors.Is(err, ErrProbeFailed) {
+				t.Fatalf("expected unconfirmed cleanup to fail probe, got %v", err)
+			}
+			var report map[string]any
+			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+				t.Fatal(err)
+			}
+			fileRemoved := report["permanent_absence_verified"] == true
+			folderRemoved := report["temporary_directory_removed"] == true
+			if fileRemoved == tc.options.omitFile || folderRemoved == tc.options.omitFolder {
+				t.Fatalf("unconfirmed objects should remain: %+v", report)
+			}
+		})
+	}
+}
+
+func TestProbeArchiveChecksZIPContents(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options fixtureOptions
+	}{
+		{"malformed zip", fixtureOptions{archiveBody: []byte("PK\x03\x04not-an-archive")}},
+		{"missing object", fixtureOptions{archiveEntry: "other.bin"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := probeFixture(t, tc.options)
+			var stdout bytes.Buffer
+			in := strings.NewReader(`{"Accounts":[{"Username":"u","Password":"p"}],"Files":true,"Archive":true}`)
+			if err := Run(context.Background(), cfg, in, &stdout); !errors.Is(err, ErrProbeFailed) {
+				t.Fatalf("expected invalid archive to fail probe, got %v", err)
+			}
+			var report map[string]any
+			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+				t.Fatal(err)
+			}
+			if report["archive_download_valid"] != nil || report["temporary_directory_removed"] != true {
+				t.Fatalf("archive flag or cleanup is incorrect: %+v", report)
+			}
+		})
+	}
+}
+
+type failedReceipt struct{ err error }
+
+func (w failedReceipt) Write([]byte) (int, error) { return 0, w.err }
+
+func TestProbeReportsReceiptWriteFailure(t *testing.T) {
+	cfg := probeFixture(t, fixtureOptions{})
+	in := strings.NewReader(`{"Accounts":[{"Username":"u","Password":"p"}]}`)
+	want := errors.New("receipt write failed")
+	if err := Run(context.Background(), cfg, in, failedReceipt{err: want}); !errors.Is(err, want) {
+		t.Fatalf("expected output write error, got %v", err)
 	}
 }

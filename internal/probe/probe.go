@@ -3,6 +3,7 @@
 package probe
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/md5"
@@ -54,6 +55,7 @@ func Run(parentCtx context.Context, cfg bhpan.Config, stdin io.Reader, stdout io
 		cfg.Timeout = 60 * time.Second
 	}
 	failed := false
+	receipts := json.NewEncoder(stdout)
 	for i := range in.Accounts {
 		a := in.Accounts[i]
 		in.Accounts[i] = Account{}
@@ -63,7 +65,9 @@ func Run(parentCtx context.Context, cfg bhpan.Config, stdin io.Reader, stdout io
 			failed = true
 		}
 		cancel()
-		_ = json.NewEncoder(stdout).Encode(result)
+		if err := receipts.Encode(result); err != nil {
+			return fmt.Errorf("probe: write receipt: %w", err)
+		}
 	}
 	if failed {
 		return ErrProbeFailed
@@ -155,7 +159,7 @@ func files(ctx context.Context, cfg bhpan.Config, c *bhpan.Client, root string, 
 		e := c.Delete(cleanCtx, dir)
 		if e == nil {
 			var recycleID string
-			recycleID, e = recycled(cleanCtx, c, root, name)
+			recycleID, e = recycled(cleanCtx, c, root, dir, true)
 			if e == nil {
 				e = c.Purge(cleanCtx, recycleID)
 			}
@@ -211,25 +215,18 @@ func files(ctx context.Context, cfg bhpan.Config, c *bhpan.Client, root string, 
 	if err = c.Delete(ctx, moved); err != nil {
 		return err
 	}
-	if _, err = c.RecycleBin(ctx, root, 0, 100); err != nil {
-		return err
-	}
-	recycleID, err := recycled(ctx, c, root, recycleName)
+	recycleID, err := recycled(ctx, c, root, moved, false)
 	if err != nil {
 		return err
 	}
-	stableID := moved[strings.LastIndex(moved, "/")+1:]
-	metadata, err := c.FileInfo(ctx, stableID)
-	if err != nil {
-		return err
-	}
-	if metadata.DocumentID != recycleID {
-		return errors.New("probe: recycle identity mismatch")
-	}
+	stableID := objectID(root, moved)
 	result["recycle_object_id_preserved"] = true
 	restored, err := c.Restore(ctx, recycleID)
 	if err != nil {
 		return err
+	}
+	if objectID(root, restored) != stableID {
+		return errors.New("probe: restored object identity mismatch")
 	}
 	if err = verifyDownload(ctx, c, restored, payload); err != nil {
 		return err
@@ -237,7 +234,7 @@ func files(ctx context.Context, cfg bhpan.Config, c *bhpan.Client, root string, 
 	if err = c.Delete(ctx, restored); err != nil {
 		return err
 	}
-	recycleID, err = recycled(ctx, c, root, recycleName)
+	recycleID, err = recycled(ctx, c, root, restored, false)
 	if err != nil {
 		return err
 	}
@@ -255,7 +252,7 @@ func files(ctx context.Context, cfg bhpan.Config, c *bhpan.Client, root string, 
 		}
 	}
 	if in.Archive {
-		if err = archive(ctx, c, nested, upload.DocumentID); err != nil {
+		if err = archive(ctx, c, nested, upload.DocumentID, payload); err != nil {
 			return err
 		}
 		result["archive_download_valid"] = true
@@ -301,14 +298,34 @@ func fastUpload(ctx context.Context, c *bhpan.Client, dir string, payload []byte
 	return nil
 }
 
-func archive(ctx context.Context, c *bhpan.Client, dirID, fileID string) error {
-	var dst bytes.Buffer
-	n, err := c.DownloadArchive(ctx, "probe-archive", []string{dirID}, []string{fileID}, &dst)
+type archiveBuffer struct{ bytes.Buffer }
+
+func (b *archiveBuffer) Write(data []byte) (int, error) {
+	const maxBytes = 64 << 10
+	if len(data) > maxBytes-b.Len() {
+		return 0, errors.New("probe: archive exceeds verification limit")
+	}
+	return b.Buffer.Write(data)
+}
+
+func archive(ctx context.Context, c *bhpan.Client, dirID, fileID string, want []byte) error {
+	var dst archiveBuffer
+	_, err := c.DownloadArchive(ctx, "probe-archive", []string{dirID}, []string{fileID}, &dst)
 	if err != nil {
 		return err
 	}
-	if n <= 0 || int64(dst.Len()) != n {
-		return errors.New("probe: empty or mismatched archive stream")
+	z, err := zip.NewReader(bytes.NewReader(dst.Bytes()), int64(dst.Len()))
+	if err != nil {
+		return errors.New("probe: invalid ZIP archive")
+	}
+	entry, err := z.Open("renamed.bin")
+	if err != nil {
+		return errors.New("probe: expected archive entry absent")
+	}
+	defer entry.Close()
+	got, err := io.ReadAll(io.LimitReader(entry, int64(len(want))+1))
+	if err != nil || !bytes.Equal(got, want) {
+		return errors.New("probe: archive entry content mismatch")
 	}
 	return nil
 }
@@ -462,29 +479,46 @@ func sharedDirectory(ctx context.Context, cfg bhpan.Config, c *bhpan.Client, fol
 	return nil
 }
 
-func recycled(ctx context.Context, c *bhpan.Client, root, name string) (string, error) {
+func objectID(root, docID string) string {
+	relative, ok := strings.CutPrefix(docID, root+"/")
+	if !ok {
+		return ""
+	}
+	return relative[strings.LastIndexByte(relative, '/')+1:]
+}
+
+func recycled(ctx context.Context, c *bhpan.Client, root, liveID string, directory bool) (string, error) {
+	id := objectID(root, liveID)
+	if id == "" {
+		return "", errors.New("probe: could not verify created object identity")
+	}
+	var recycledID string
+	if !directory {
+		metadata, err := c.FileInfo(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		recycledID = metadata.DocumentID
+	}
 	for start := 0; start < 10000; start += 100 {
 		d, e := c.RecycleBin(ctx, root, start, 100)
 		if e != nil {
 			return "", e
 		}
-		var found string
-		for _, entries := range [][]bhpan.Entry{d.Directories, d.Files} {
-			for _, item := range entries {
-				if item.Name == name {
-					if found != "" {
-						return "", errors.New("probe: ambiguous recycle entry")
-					}
-					found = item.ID
-				}
-			}
+		entries := d.Files
+		if directory {
+			entries = d.Directories
 		}
-		if found != "" {
-			return found, nil
+		for _, item := range entries {
+			// The folder API has no FileInfo lookup. Its library-scoped GNS
+			// object identifier is the final component of the created address.
+			if item.ID == recycledID || (directory && objectID(root, item.ID) == id) {
+				return item.ID, nil
+			}
 		}
 		if len(d.Files)+len(d.Directories) < 100 {
 			break
 		}
 	}
-	return "", errors.New("probe: created entry absent from recycle bin")
+	return "", errors.New("probe: created object could not be confirmed in recycle bin")
 }
